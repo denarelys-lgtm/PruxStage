@@ -81,10 +81,18 @@ public final class PruxAdbEngine {
                             PruxAdbConnectionManager.getInstance(appContext);
                     manager.pair(host, port, code);
                     ok = true;
-                    try { manager.autoConnect(appContext, 15_000L); }
-                    catch (Throwable ignored) {}
-                    markConnected();
-                    message = "Pareado correctamente";
+                    boolean transportConnected = false;
+                    try { transportConnected = manager.autoConnect(appContext, 15_000L); }
+                    catch (Throwable connectError) {
+                        Log.w(TAG, "Emparejamiento correcto, pero autoConnect aún no conectó", connectError);
+                    }
+                    if (transportConnected) {
+                        markConnected();
+                        message = "Pareado y conectado correctamente";
+                    } else {
+                        markDisconnected();
+                        message = "Pareado correctamente; conexión ADB pendiente";
+                    }
                 }
                 }
             } catch (Throwable e) {
@@ -195,6 +203,7 @@ public final class PruxAdbEngine {
                                 response = sb.toString();
                             }
                             ok = true;
+                            markConnected();
                         } catch (Throwable e) {
                             response = e.getMessage() == null ? "error" : e.getMessage();
                             markDisconnected();
@@ -202,9 +211,13 @@ public final class PruxAdbEngine {
                                     + "): " + command, e);
                             if (attempt == 0) {
                                 try {
-                                    AbsAdbConnectionManager manager =
+                                    // Descartar el transporte que acaba de cerrar el stream.
+                                    // resetInstance conserva los archivos de identidad ADB;
+                                    // solo reconstruye el manager/conector.
+                                    PruxAdbConnectionManager.resetInstance();
+                                    AbsAdbConnectionManager freshManager =
                                             PruxAdbConnectionManager.getInstance(appContext);
-                                    if (!ensureConnected(manager)) break;
+                                    if (!ensureConnected(freshManager)) break;
                                     markConnected();
                                 } catch (Throwable reconnectError) {
                                     Log.w(TAG, "Reconexión ADB para reintento falló", reconnectError);
