@@ -58,6 +58,7 @@ public class CameraService extends Service {
     private static final String PREF_CAMERA_REQUESTED = "camera_requested";
     private static final String PREF_SCREEN_REQUESTED = "screen_capture_requested";
     private static final String ACTION_RECOVER_CAMERA = "com.example.detectcamera.ACTION_RECOVER_CAMERA";
+    private static final String ACTION_PROJECTION_CANCELLED = "com.example.detectcamera.ACTION_PROJECTION_CANCELLED";
 
     private static final int MAX_REINTENTOS_CAMARA = 5;
     private static final long DELAY_REINTENTO_BASE_MS = 1500;
@@ -178,11 +179,23 @@ public class CameraService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         boolean esProyeccion = intent != null && "ACTION_START_PROJECTION".equals(intent.getAction());
+        String action = intent == null ? null : intent.getAction();
+        boolean esCancelacionProyeccion = ACTION_PROJECTION_CANCELLED.equals(action);
         if (esProyeccion) reportCoreState("capture", "STARTING", "PROJECTION_START_REQUESTED");
 
         actualizarNotificacionYServicio(esProyeccion);
 
-        if (ACTION_RECOVER_CAMERA.equals(intent == null ? null : intent.getAction())) {
+        if (esCancelacionProyeccion) {
+            synchronized (this) {
+                projectionLaunchPending = false;
+                projectionStartInProgress = false;
+            }
+            reportCoreState("capture", "WAITING_PERMISSION", "PROJECTION_PERMISSION_CANCELLED");
+            Log.i("CameraService", "El diálogo de MediaProjection fue cancelado; solicitud liberada.");
+            return START_STICKY;
+        }
+
+        if (ACTION_RECOVER_CAMERA.equals(action)) {
             cameraAwaitingUserAction = false;
             if (backgroundHandler != null) backgroundHandler.post(this::iniciarCamara);
         }
