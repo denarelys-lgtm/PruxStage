@@ -73,6 +73,9 @@ public class CameraService extends Service {
     private WebServer webServer;
     private ScreenCaptureController screenCaptureController;
     private MediaProjection activeMediaProjection;
+    // Evita que varias rutas de recuperación lancen diálogos/sesiones duplicados.
+    private boolean projectionLaunchPending = false;
+    private boolean projectionStartInProgress = false;
 
     private HandlerThread backgroundThread;
     private Handler backgroundHandler;
@@ -295,17 +298,63 @@ public class CameraService extends Service {
     }
 
     public void activarCapturaPantalla() {
-        backgroundHandler.post(() -> {
-            if (screenCaptureController != null && screenCaptureController.isRunning()) return;
+        Handler handler = backgroundHandler;
+        if (handler == null || serviceDestroying) {
+            Log.w("CameraService", "No se puede solicitar MediaProjection: servicio no preparado.");
+            return;
+        }
+
+        handler.post(() -> {
+            synchronized (CameraService.this) {
+                if (serviceDestroying) return;
+                if (activeMediaProjection != null && screenCaptureController != null
+                        && screenCaptureController.isRunning()) {
+                    Log.d("CameraService", "MediaProjection ya está activa; solicitud duplicada ignorada.");
+                    return;
+                }
+                if (projectionLaunchPending || projectionStartInProgress) {
+                    Log.d("CameraService", "Solicitud de MediaProjection ya está en curso; duplicado ignorado.");
+                    return;
+                }
+                projectionLaunchPending = true;
+            }
 
             if (MediaProjectionHelper.isPruxAdbAvailable(this)) {
-                MediaProjectionHelper.preparar(this);
-                MediaProjectionHelper.ejecutarComandoShell(this,
-                        "am start -n " + getPackageName() + "/.ProjectionActivity");
+                // Preparar appops/grant en secuencia y lanzar la Activity solo
+                // cuando la cola ADB haya terminado ambos comandos.
+                PruxPrivilegedBridge.prepareMediaProjection(this, () -> {
+                    synchronized (CameraService.this) {
+                        if (!projectionLaunchPending || serviceDestroying) return;
+                    }
+                    PruxAdbEngine.get(this).executeAllowed(
+                            "am start -n " + getPackageName() + "/.ProjectionActivity",
+                            (ok, output) -> {
+                                if (!ok) {
+                                    Log.e("CameraService", "No se pudo lanzar ProjectionActivity por ADB: " + output);
+                                    runOnBackground(() -> {
+                                        synchronized (CameraService.this) {
+                                            projectionLaunchPending = false;
+                                        }
+                                        mostrarNotificacionSolicitudProyeccion();
+                                    });
+                                } else {
+                                    Log.i("CameraService", "ProjectionActivity lanzada por ADB.");
+                                }
+                            });
+                });
             } else {
+                synchronized (CameraService.this) {
+                    projectionLaunchPending = false;
+                }
                 mostrarNotificacionSolicitudProyeccion();
             }
         });
+    }
+
+    private void runOnBackground(Runnable action) {
+        Handler handler = backgroundHandler;
+        if (handler != null) handler.post(action);
+        else action.run();
     }
 
     private void mostrarNotificacionSolicitudProyeccion() {
@@ -341,41 +390,92 @@ public class CameraService extends Service {
     }
 
     private synchronized void iniciarProyeccionPantalla(int resultCode, Intent data) {
+        projectionLaunchPending = false;
+
         if (resultCode != Activity.RESULT_OK || data == null) {
+            projectionStartInProgress = false;
             reportCoreState("capture", "WAITING_PERMISSION", "SCREEN_CAPTURE_PERMISSION_NOT_GRANTED");
+            Log.w("CameraService", "El usuario no autorizó MediaProjection; no se inicia una sesión.");
             return;
         }
 
-        detenerProyeccionPantalla();
-        setRuntimeFlag(PREF_SCREEN_REQUESTED, true);
+        // No detener y recrear una sesión válida: Android trata los tokens de
+        // MediaProjection como recursos de un solo uso y un callback tardío de
+        // la sesión anterior podía borrar el estado de la nueva.
+        if (activeMediaProjection != null && screenCaptureController != null
+                && screenCaptureController.isRunning()) {
+            projectionStartInProgress = false;
+            Log.w("CameraService", "Resultado duplicado ignorado: MediaProjection ya está activa.");
+            return;
+        }
+        if (projectionStartInProgress) {
+            Log.w("CameraService", "Inicio duplicado de MediaProjection ignorado.");
+            return;
+        }
+        projectionStartInProgress = true;
 
+        setRuntimeFlag(PREF_SCREEN_REQUESTED, true);
         MediaProjectionManager projectionManager =
                 (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
 
-        if (projectionManager != null) {
+        try {
+            if (projectionManager == null) {
+                throw new IllegalStateException("MediaProjectionManager no disponible");
+            }
             MediaProjection mediaProjection = projectionManager.getMediaProjection(resultCode, data);
-            if (mediaProjection != null) {
-                this.activeMediaProjection = mediaProjection;
-                mediaProjection.registerCallback(new MediaProjection.Callback() {
-                    @Override public void onStop() {
-                        synchronized (CameraService.this) {
+            if (mediaProjection == null) {
+                throw new IllegalStateException("Android devolvió una sesión MediaProjection nula");
+            }
+
+            this.activeMediaProjection = mediaProjection;
+            mediaProjection.registerCallback(new MediaProjection.Callback() {
+                @Override public void onStop() {
+                    boolean wasCurrent;
+                    synchronized (CameraService.this) {
+                        wasCurrent = activeMediaProjection == mediaProjection;
+                        if (wasCurrent) {
                             activeMediaProjection = null;
-                            screenCaptureController = null;
-                        }
-                        // La sesión ya no es válida: conservar la intención y pedir
-                        // una nueva autorización explícita al usuario.
-                        if (!serviceDestroying && isScreenCaptureRequested(CameraService.this)) {
-                            reportCoreState("capture", "WAITING_PERMISSION", "PROJECTION_REAUTH_REQUIRED");
-                            mostrarNotificacionSolicitudProyeccion();
+                            if (screenCaptureController != null) {
+                                screenCaptureController.release();
+                                screenCaptureController = null;
+                            }
+                            projectionStartInProgress = false;
                         }
                     }
-                }, backgroundHandler);
-                screenCaptureController = new ScreenCaptureController(this, mediaProjection, webServer);
-                screenCaptureController.start();
-                reportCoreState("capture", screenCaptureController.isRunning() ? "RUNNING" : "ERROR",
-                        screenCaptureController.isRunning() ? "SCREEN_CAPTURE_STARTED" : "SCREEN_CAPTURE_START_FAILED");
-                Log.i("CameraService", "Nueva sesión de MediaProjection iniciada con éxito.");
+                    // Un callback antiguo o provocado por detenerProyeccionPantalla()
+                    // no debe borrar ni notificar sobre una sesión posterior.
+                    if (wasCurrent && !serviceDestroying
+                            && isScreenCaptureRequested(CameraService.this)) {
+                        reportCoreState("capture", "WAITING_PERMISSION", "PROJECTION_REAUTH_REQUIRED");
+                        mostrarNotificacionSolicitudProyeccion();
+                    }
+                }
+            }, backgroundHandler);
+
+            screenCaptureController = new ScreenCaptureController(this, mediaProjection, webServer);
+            screenCaptureController.start();
+            projectionStartInProgress = false;
+            boolean running = screenCaptureController.isRunning();
+            reportCoreState("capture", running ? "RUNNING" : "ERROR",
+                    running ? "SCREEN_CAPTURE_STARTED" : "SCREEN_CAPTURE_START_FAILED");
+            Log.i("CameraService", running
+                    ? "Nueva sesión de MediaProjection iniciada correctamente."
+                    : "MediaProjection obtenida, pero ScreenCaptureController no inició.");
+            if (!running) {
+                setRuntimeFlag(PREF_SCREEN_REQUESTED, false);
+                screenCaptureController.release();
+                screenCaptureController = null;
+                activeMediaProjection = null;
+                try { mediaProjection.stop(); } catch (Throwable ignored) {}
             }
+        } catch (Throwable error) {
+            projectionStartInProgress = false;
+            setRuntimeFlag(PREF_SCREEN_REQUESTED, false);
+            activeMediaProjection = null;
+            screenCaptureController = null;
+            reportCoreState("capture", "ERROR", "PROJECTION_START_FAILED");
+            Log.e("CameraService", "No se pudo iniciar MediaProjection", error);
+            mostrarNotificacionSolicitudProyeccion();
         }
     }
 
@@ -385,14 +485,27 @@ public class CameraService extends Service {
 
     public synchronized void detenerProyeccionPantalla() {
         setRuntimeFlag(PREF_SCREEN_REQUESTED, false);
-        if (screenCaptureController != null) {
-            screenCaptureController.release();
-            screenCaptureController = null;
+        projectionLaunchPending = false;
+        projectionStartInProgress = false;
+
+        ScreenCaptureController controller = screenCaptureController;
+        MediaProjection projection = activeMediaProjection;
+        // Invalidar las referencias antes de stop(): onStop() puede llegar
+        // después y no debe confundir una detención voluntaria con una caída.
+        screenCaptureController = null;
+        activeMediaProjection = null;
+
+        if (controller != null) {
+            try { controller.release(); } catch (Throwable error) {
+                Log.w("CameraService", "Error liberando ScreenCaptureController", error);
+            }
         }
-        if (activeMediaProjection != null) {
-            try { activeMediaProjection.stop(); } catch (Exception ignored) {}
-            activeMediaProjection = null;
+        if (projection != null) {
+            try { projection.stop(); } catch (Throwable error) {
+                Log.w("CameraService", "Error deteniendo MediaProjection", error);
+            }
         }
+
         actualizarNotificacionYServicio(false);
         reportCoreState("capture", "STOPPED", "SCREEN_CAPTURE_STOPPED");
         Log.i("CameraService", "Proyección de pantalla detenida y recursos liberados por completo.");
@@ -744,13 +857,16 @@ public class CameraService extends Service {
         // No borrar la intención persistida al destruirse el servicio: permite
         // distinguir una caída inesperada de una orden explícita de apagado.
         detenerCamaraInterno();
-        if (activeMediaProjection != null) {
-            try { activeMediaProjection.stop(); } catch (Exception ignored) {}
-            activeMediaProjection = null;
-        }
+        projectionLaunchPending = false;
+        projectionStartInProgress = false;
+        MediaProjection projectionToStop = activeMediaProjection;
+        activeMediaProjection = null;
         if (screenCaptureController != null) {
             screenCaptureController.release();
             screenCaptureController = null;
+        }
+        if (projectionToStop != null) {
+            try { projectionToStop.stop(); } catch (Exception ignored) {}
         }
         reportCoreState("camera", "STOPPED", "CAMERA_SERVICE_STOPPED");
 
