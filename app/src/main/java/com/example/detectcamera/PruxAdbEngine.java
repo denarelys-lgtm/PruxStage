@@ -10,8 +10,12 @@ import androidx.annotation.Nullable;
 
 import com.example.detectcamera.core.PruxCore;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 import io.github.muntashirakon.adb.AbsAdbConnectionManager;
 import io.github.muntashirakon.adb.AdbStream;
@@ -25,6 +29,13 @@ public final class PruxAdbEngine {
 
     private final Context appContext;
     private final Object connectionLock = new Object();
+    // Todas las operaciones ADB asíncronas pasan por una única cola.
+    // El manager/transport de muntashirakon no debe abrir streams concurrentes.
+    private final ExecutorService adbExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "prux-adb-serial");
+        t.setDaemon(true);
+        return t;
+    });
 
     private volatile boolean connected = false;
     private volatile boolean monitoring = false;
@@ -53,11 +64,12 @@ public final class PruxAdbEngine {
 
     public void pair(@NonNull String host, int port, @NonNull String code,
                      @Nullable Callback callback) {
-        new Thread(() -> {
+        adbExecutor.execute(() -> {
             boolean ok = false;
             String message;
 
             try {
+                synchronized (connectionLock) {
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
                     // Android 8-10: sin TLS pairing. Fallback con root.
                     ok = tryRootAdbFallback();
@@ -69,10 +81,19 @@ public final class PruxAdbEngine {
                             PruxAdbConnectionManager.getInstance(appContext);
                     manager.pair(host, port, code);
                     ok = true;
-                    try { manager.autoConnect(appContext, 15_000L); }
-                    catch (Throwable ignored) {}
-                    markConnected();
-                    message = "Pareado correctamente";
+                    boolean transportConnected = false;
+                    try { transportConnected = manager.autoConnect(appContext, 15_000L); }
+                    catch (Throwable connectError) {
+                        Log.w(TAG, "Emparejamiento correcto, pero autoConnect aún no conectó", connectError);
+                    }
+                    if (transportConnected) {
+                        markConnected();
+                        message = "Pareado y conectado correctamente";
+                    } else {
+                        markDisconnected();
+                        message = "Pareado correctamente; conexión ADB pendiente";
+                    }
+                }
                 }
             } catch (Throwable e) {
                 message = "Error: " + (e.getMessage() == null ? "desconocido" : e.getMessage());
@@ -80,7 +101,7 @@ public final class PruxAdbEngine {
             }
 
             if (callback != null) callback.onResult(ok, message);
-        }, "prux-adb-pair").start();
+        });
     }
 
     /** Fallback para Android 8-10: usa root para levantar adbd en 5555. */
@@ -114,15 +135,17 @@ public final class PruxAdbEngine {
     // -------------------------------------------------------------- reconnect
 
     public void reconnect(@Nullable Callback callback) {
-        new Thread(() -> {
+        adbExecutor.execute(() -> {
             boolean ok;
             String message;
             try {
+                synchronized (connectionLock) {
                 AbsAdbConnectionManager manager =
                         PruxAdbConnectionManager.getInstance(appContext);
                 ok = ensureConnected(manager);
                 message = ok ? "Conectado" : "No se pudo conectar";
                 if (ok) markConnected(); else markDisconnected();
+                }
             } catch (Throwable e) {
                 ok = false;
                 message = "Error: " + (e.getMessage() == null ? "desconocido" : e.getMessage());
@@ -130,7 +153,7 @@ public final class PruxAdbEngine {
                 markDisconnected();
             }
             if (callback != null) callback.onResult(ok, message);
-        }, "prux-adb-reconnect").start();
+        });
     }
 
     public boolean connect() {
@@ -153,39 +176,67 @@ public final class PruxAdbEngine {
     // -------------------------------------------------------- executeAllowed
 
     public void executeAllowed(@NonNull String command, @Nullable Callback callback) {
-        new Thread(() -> {
-            boolean ok = false;
-            String response = "";
-            AdbStream stream = null;
-            try {
-                AbsAdbConnectionManager manager =
-                        PruxAdbConnectionManager.getInstance(appContext);
-                if (!connected && !ensureConnected(manager)) {
-                    throw new IllegalStateException("ADB no conectado");
-                }
-                stream = manager.openStream("shell:" + command);
-                if (stream != null) {
-                    try (InputStream is = stream.openInputStream()) {
-                        byte[] buf = new byte[4096];
-                        int n;
-                        StringBuilder sb = new StringBuilder();
-                        while ((n = is.read(buf)) > 0) {
-                            sb.append(new String(buf, 0, n, StandardCharsets.UTF_8));
+        try {
+            adbExecutor.execute(() -> {
+                boolean ok = false;
+                String response = "";
+                synchronized (connectionLock) {
+                    for (int attempt = 0; attempt < 2 && !ok; attempt++) {
+                        AdbStream stream = null;
+                        try {
+                            AbsAdbConnectionManager manager =
+                                    PruxAdbConnectionManager.getInstance(appContext);
+                            if (!connected && !ensureConnected(manager)) {
+                                throw new IllegalStateException("ADB no conectado");
+                            }
+                            stream = manager.openStream("shell:" + command);
+                            if (stream == null) {
+                                throw new IOException("ADB devolvió un stream nulo");
+                            }
+                            try (InputStream is = stream.openInputStream()) {
+                                byte[] buf = new byte[4096];
+                                int n;
+                                StringBuilder sb = new StringBuilder();
+                                while ((n = is.read(buf)) != -1) {
+                                    if (n > 0) sb.append(new String(buf, 0, n, StandardCharsets.UTF_8));
+                                }
+                                response = sb.toString();
+                            }
+                            ok = true;
+                            markConnected();
+                        } catch (Throwable e) {
+                            response = e.getMessage() == null ? "error" : e.getMessage();
+                            markDisconnected();
+                            Log.e(TAG, "executeAllowed falló (intento " + (attempt + 1)
+                                    + "): " + command, e);
+                            if (attempt == 0) {
+                                try {
+                                    // Descartar el transporte que acaba de cerrar el stream.
+                                    // resetInstance conserva los archivos de identidad ADB;
+                                    // solo reconstruye el manager/conector.
+                                    PruxAdbConnectionManager.resetInstance();
+                                    AbsAdbConnectionManager freshManager =
+                                            PruxAdbConnectionManager.getInstance(appContext);
+                                    if (!ensureConnected(freshManager)) break;
+                                    markConnected();
+                                } catch (Throwable reconnectError) {
+                                    Log.w(TAG, "Reconexión ADB para reintento falló", reconnectError);
+                                    break;
+                                }
+                            }
+                        } finally {
+                            if (stream != null) {
+                                try { stream.close(); } catch (Throwable ignored) {}
+                            }
                         }
-                        response = sb.toString();
                     }
-                    ok = true;
                 }
-            } catch (Throwable e) {
-                response = e.getMessage() == null ? "error" : e.getMessage();
-                Log.e(TAG, "executeAllowed falló: " + command, e);
-            } finally {
-                if (stream != null) {
-                    try { stream.close(); } catch (Throwable ignored) {}
-                }
-            }
-            if (callback != null) callback.onResult(ok, response);
-        }, "prux-adb-exec").start();
+                if (callback != null) callback.onResult(ok, response);
+            });
+        } catch (RejectedExecutionException e) {
+            Log.e(TAG, "Cola ADB no disponible para: " + command, e);
+            if (callback != null) callback.onResult(false, "Cola ADB no disponible");
+        }
     }
 
     // -------------------------------------------------- monitoring persistente
@@ -201,7 +252,9 @@ public final class PruxAdbEngine {
                         try {
                             AbsAdbConnectionManager manager =
                                     PruxAdbConnectionManager.getInstance(appContext);
-                            if (ensureConnected(manager)) markConnected();
+                            synchronized (connectionLock) {
+                                if (ensureConnected(manager)) markConnected();
+                            }
                         } catch (Throwable ignored) {}
                     }
                 } catch (InterruptedException e) {

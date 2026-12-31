@@ -22,6 +22,7 @@ public class ProjectionActivity extends Activity {
         if (manager != null) {
             startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_CODE);
         } else {
+            notifyProjectionCancelled();
             finish();
         }
     }
@@ -42,8 +43,23 @@ public class ProjectionActivity extends Activity {
                 } catch (Throwable t) {
                     startService(serviceIntent);
                 }
+            } else {
+                notifyProjectionCancelled();
             }
         }
         finish();
+    }
+
+    private void notifyProjectionCancelled() {
+        Intent serviceIntent = new Intent(this, CameraService.class);
+        serviceIntent.setAction("com.example.detectcamera.ACTION_PROJECTION_CANCELLED");
+        try {
+            startService(serviceIntent);
+        } catch (Throwable t) {
+            try {
+                ContextCompat.startForegroundService(this, serviceIntent);
+            } catch (Throwable ignored) {
+            }
+        }
     }
 }
