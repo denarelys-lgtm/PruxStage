@@ -2,6 +2,10 @@ package com.example.detectcamera;
 
 import android.content.Context;
 import android.util.Log;
+import android.content.SharedPreferences;
+
+import java.util.ArrayList;
+import java.util.List;
 
 import org.webrtc.AudioSource;
 import org.webrtc.MediaConstraints;
@@ -66,10 +70,31 @@ public final class PruxWebRtcSession {
     }
 
     private void createPeer() {
-        PeerConnection.IceServer stun = PeerConnection.IceServer
-                .builder("stun:stun.l.google.com:19302").createIceServer();
+        List<PeerConnection.IceServer> iceServers = new ArrayList<>();
+        iceServers.add(PeerConnection.IceServer
+                .builder("stun:stun.l.google.com:19302").createIceServer());
+
+        // TURN es opcional y configurable sin recompilar. Introducir URLs separadas
+        // por coma en las preferencias "prux_webrtc".
+        SharedPreferences prefs = context.getSharedPreferences("prux_webrtc", Context.MODE_PRIVATE);
+        String turnUrls = prefs.getString("turn_urls", "");
+        String turnUser = prefs.getString("turn_username", "");
+        String turnCredential = prefs.getString("turn_credential", "");
+        if (turnUrls != null && !turnUrls.trim().isEmpty()
+                && turnUser != null && !turnUser.trim().isEmpty()
+                && turnCredential != null && !turnCredential.trim().isEmpty()) {
+            for (String rawUrl : turnUrls.split(",")) {
+                String url = rawUrl.trim();
+                if (url.isEmpty()) continue;
+                iceServers.add(PeerConnection.IceServer.builder(url)
+                        .setUsername(turnUser.trim())
+                        .setPassword(turnCredential)
+                        .createIceServer());
+            }
+        }
+
         PeerConnection.RTCConfiguration config =
-                new PeerConnection.RTCConfiguration(Collections.singletonList(stun));
+                new PeerConnection.RTCConfiguration(iceServers);
         config.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
         config.continualGatheringPolicy =
                 PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY;
