@@ -576,9 +576,26 @@ public class WebServer extends NanoHTTPD {
                 modo = 2;
             }
 
-            MediaProjection projection = (cameraService != null)
-                    ? cameraService.getMediaProjection()
-                    : null;
+            CameraService service = cameraService;
+            if (service == null) {
+                return newFixedLengthResponse(Response.Status.SERVICE_UNAVAILABLE,
+                        "text/plain; charset=utf-8", "El servicio PRUX no está disponible.");
+            }
+
+            if (modo == 1 && android.os.Build.VERSION.SDK_INT >= 23
+                    && service.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                return newFixedLengthResponse(Response.Status.FORBIDDEN,
+                        "text/plain; charset=utf-8",
+                        "Permiso de micrófono denegado. Abre PRUX y concede el permiso.");
+            }
+
+            MediaProjection projection = service.getMediaProjection();
+            if (modo == 2 && (android.os.Build.VERSION.SDK_INT < 29 || projection == null)) {
+                return newFixedLengthResponse(Response.Status.CONFLICT,
+                        "text/plain; charset=utf-8",
+                        "El audio interno requiere Android 10+ y la captura de pantalla activa.");
+            }
 
             InputStream audioStream =
                     audioStreamManager.iniciarCaptura(modo, projection);
