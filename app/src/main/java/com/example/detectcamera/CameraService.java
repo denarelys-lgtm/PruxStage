@@ -360,6 +360,7 @@ public class CameraService extends Service {
                 mediaProjection.registerCallback(new MediaProjection.Callback() {
                     @Override public void onStop() {
                         synchronized (CameraService.this) {
+                            detenerSesionWebRtcInterna();
                             activeMediaProjection = null;
                             screenCaptureController = null;
                         }
