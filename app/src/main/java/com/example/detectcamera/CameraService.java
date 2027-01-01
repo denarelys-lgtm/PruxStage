@@ -72,6 +72,7 @@ public class CameraService extends Service {
 
     private WebServer webServer;
     private ScreenCaptureController screenCaptureController;
+    private PruxWebRtcSession webRtcSession;
     private MediaProjection activeMediaProjection;
 
     private HandlerThread backgroundThread;
@@ -383,7 +384,38 @@ public class CameraService extends Service {
         return this.activeMediaProjection;
     }
 
+    /**
+     * Responde a una oferta WebRTC usando la captura MediaProjection ya activa.
+     * Nunca solicita permisos ni crea una segunda proyección.
+     */
+    public synchronized String responderOfertaWebRtc(String offerSdp) throws Exception {
+        if (screenCaptureController == null || !screenCaptureController.isRunning()) {
+            throw new IllegalStateException("La captura de pantalla no está activa.");
+        }
+        if (webRtcSession == null) {
+            webRtcSession = new PruxWebRtcSession(this, screenCaptureController);
+        }
+        try {
+            return webRtcSession.answerOffer(offerSdp);
+        } catch (Exception error) {
+            detenerSesionWebRtcInterna();
+            throw error;
+        }
+    }
+
+    public synchronized void detenerSesionWebRtc() {
+        detenerSesionWebRtcInterna();
+    }
+
+    private void detenerSesionWebRtcInterna() {
+        if (webRtcSession != null) {
+            try { webRtcSession.close(); } catch (Throwable ignored) {}
+            webRtcSession = null;
+        }
+    }
+
     public synchronized void detenerProyeccionPantalla() {
+        detenerSesionWebRtcInterna();
         setRuntimeFlag(PREF_SCREEN_REQUESTED, false);
         if (screenCaptureController != null) {
             screenCaptureController.release();
@@ -740,6 +772,7 @@ public class CameraService extends Service {
     @Override
     public void onDestroy() {
         serviceDestroying = true;
+        detenerSesionWebRtcInterna();
         reportCoreState("camera", "STOPPING", "CAMERA_SERVICE_STOPPING");
         // No borrar la intención persistida al destruirse el servicio: permite
         // distinguir una caída inesperada de una orden explícita de apagado.
