@@ -58,6 +58,8 @@ public final class ScreenCaptureController {
 
     private volatile boolean released;
     private volatile boolean projectionStopped;
+    // Consumidor opcional: nunca crea otra sesión de MediaProjection.
+    private volatile PruxWebRtcCapturer webRtcCapturer;
 
     public ScreenCaptureController(
             Context context,
@@ -203,6 +205,14 @@ public final class ScreenCaptureController {
             }
             safeBuffer.limit((int) requiredBytes);
 
+            // WebRTC consume el mismo frame del ImageReader; se invoca antes de
+            // que Bitmap.copyPixelsFromBuffer avance la posición del buffer.
+            PruxWebRtcCapturer capturer = webRtcCapturer;
+            if (capturer != null && !released && !projectionStopped) {
+                capturer.onRgbaFrame(safeBuffer.asReadOnlyBuffer(), imageWidth, imageHeight,
+                        rowStride, pixelStride, image.getTimestamp());
+            }
+
             ensureReusableBitmaps(bitmapWidth, imageWidth, imageHeight);
             if (released || projectionStopped) return;
 
@@ -266,6 +276,10 @@ public final class ScreenCaptureController {
         destinationRect = null;
     }
 
+    public void setWebRtcCapturer(PruxWebRtcCapturer capturer) {
+        this.webRtcCapturer = capturer;
+    }
+
     public synchronized boolean isRunning() {
         return !released && !projectionStopped &&
                 virtualDisplay != null &&
@@ -277,6 +291,7 @@ public final class ScreenCaptureController {
     public synchronized void release() {
         if (released) return;
         released = true;
+        webRtcCapturer = null;
 
         try {
             if (virtualDisplay != null) {
