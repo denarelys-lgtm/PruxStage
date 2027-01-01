@@ -39,7 +39,7 @@ public final class PruxWebRtcCapturer implements VideoCapturer {
     }
 
     @Override
-    public void startCapture(int width, int height, int framerate) {
+    public synchronized void startCapture(int width, int height, int framerate) {
         if (disposed.get()) return;
         started = true;
         lastFrameNs = 0L;
@@ -48,7 +48,7 @@ public final class PruxWebRtcCapturer implements VideoCapturer {
     }
 
     @Override
-    public void stopCapture() {
+    public synchronized void stopCapture() {
         if (!started) return;
         started = false;
         CapturerObserver current = observer;
@@ -60,7 +60,7 @@ public final class PruxWebRtcCapturer implements VideoCapturer {
     }
 
     @Override
-    public void dispose() {
+    public synchronized void dispose() {
         if (!disposed.compareAndSet(false, true)) return;
         stopCapture();
         observer = null;
@@ -75,7 +75,7 @@ public final class PruxWebRtcCapturer implements VideoCapturer {
      * Consume el buffer RGBA mientras el ImageReader sigue abierto.
      * pixelStride/rowStride se respetan para dispositivos con padding.
      */
-    public void onRgbaFrame(ByteBuffer rgba, int frameWidth, int frameHeight,
+    public synchronized void onRgbaFrame(ByteBuffer rgba, int frameWidth, int frameHeight,
                             int rowStride, int pixelStride, long timestampNs) {
         CapturerObserver current = observer;
         if (!started || disposed.get() || current == null || rgba == null) return;
