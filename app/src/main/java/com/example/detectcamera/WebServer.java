@@ -416,6 +416,48 @@ public class WebServer extends NanoHTTPD {
         }
 
 
+
+        if ("/api/webrtc/ice-config".equals(uri)) {
+            CameraService service = cameraService;
+            if (service == null) {
+                return newFixedLengthResponse(Response.Status.SERVICE_UNAVAILABLE,
+                        "application/json; charset=utf-8", "{}");
+            }
+            try {
+                android.content.SharedPreferences prefs =
+                        service.getSharedPreferences("prux_webrtc", android.content.Context.MODE_PRIVATE);
+                org.json.JSONArray servers = new org.json.JSONArray();
+                org.json.JSONObject stun = new org.json.JSONObject();
+                stun.put("urls", "stun:stun.l.google.com:19302");
+                servers.put(stun);
+                String urls = prefs.getString("turn_urls", "");
+                String username = prefs.getString("turn_username", "");
+                String credential = prefs.getString("turn_credential", "");
+                if (urls != null && !urls.trim().isEmpty()
+                        && username != null && !username.trim().isEmpty()
+                        && credential != null && !credential.trim().isEmpty()) {
+                    for (String raw : urls.split(",")) {
+                        String url = raw.trim();
+                        if (url.isEmpty()) continue;
+                        org.json.JSONObject turn = new org.json.JSONObject();
+                        turn.put("urls", url);
+                        turn.put("username", username);
+                        turn.put("credential", credential);
+                        servers.put(turn);
+                    }
+                }
+                org.json.JSONObject result = new org.json.JSONObject();
+                result.put("iceServers", servers);
+                Response response = newFixedLengthResponse(Response.Status.OK,
+                        "application/json; charset=utf-8", result.toString());
+                response.addHeader("Cache-Control", "no-store");
+                return response;
+            } catch (Exception error) {
+                return newFixedLengthResponse(Response.Status.INTERNAL_ERROR,
+                        "application/json; charset=utf-8", "{}");
+            }
+        }
+
         if ("/api/webrtc/offer".equals(uri)) {
             if (session.getMethod() != Method.POST) {
                 return newFixedLengthResponse(Response.Status.METHOD_NOT_ALLOWED,
@@ -696,10 +738,10 @@ public class WebServer extends NanoHTTPD {
                 + "  async function iniciarWebRTC() {"
                 + "    try {"
                 + "      if (peer) await detenerWebRTC();"
-                + "      const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] }); peer = pc;"
+                + "      const iceResponse = await fetch('/api/webrtc/ice-config', { cache: 'no-store' }); if (!iceResponse.ok) throw new Error('No se pudo cargar ICE'); const iceConfig = await iceResponse.json();"\n                + "      const pc = new RTCPeerConnection({ iceServers: iceConfig.iceServers }); peer = pc;"
                 + "      pc.addTransceiver('video', { direction: 'recvonly' });"
                 + "      pc.ontrack = (event) => { const video = document.getElementById('screenVideo'); video.srcObject = event.streams[0]; video.style.display = 'block'; document.getElementById('screenImg').style.display = 'none'; video.play().catch(() => {}); };"
-                + "      pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed' || pc.connectionState === 'closed') { detenerWebRTC(); } }"
+                + "      pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') { detenerWebRTC(); } }"
                 + "      const offer = await pc.createOffer(); await pc.setLocalDescription(offer); await esperarICE(pc);"
                 + "      const response = await fetch('/api/webrtc/offer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sdp: pc.localDescription.sdp }) });"
                 + "      const data = await response.json(); if (!response.ok) throw new Error(data.error || 'Señalización rechazada');"
