@@ -385,6 +385,11 @@ public class CameraService extends Service {
         return this.activeMediaProjection;
     }
 
+    /** Estado real de MediaProjection para que el panel pueda esperar antes de negociar WebRTC. */
+    public synchronized boolean isScreenCaptureRunning() {
+        return screenCaptureController != null && screenCaptureController.isRunning();
+    }
+
     /**
      * Responde a una oferta WebRTC usando la captura MediaProjection ya activa.
      * Nunca solicita permisos ni crea una segunda proyección.
