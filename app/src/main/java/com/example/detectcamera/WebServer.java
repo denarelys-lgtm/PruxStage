@@ -424,7 +424,7 @@ public class WebServer extends NanoHTTPD {
             try {
                 if (!esOrigenMismoHost(session)) {
                     return newFixedLengthResponse(Response.Status.FORBIDDEN,
-                            "application/json; charset=utf-8", "{\\"error\\":\\"Origen no autorizado\\"}");
+                            "application/json; charset=utf-8", "{\"error\":\"Origen no autorizado\"}");
                 }
                 String contentLength = session.getHeaders().get("content-length");
                 if (contentLength != null) {
@@ -432,12 +432,12 @@ public class WebServer extends NanoHTTPD {
                         if (Long.parseLong(contentLength) > 2_000_000L) {
                             return newFixedLengthResponse(Response.Status.BAD_REQUEST,
                                     "application/json; charset=utf-8",
-                                    "{\\"error\\":\\"Oferta demasiado grande\\"}");
+                                    "{\"error\":\"Oferta demasiado grande\"}");
                         }
                     } catch (NumberFormatException invalidLength) {
                         return newFixedLengthResponse(Response.Status.BAD_REQUEST,
                                 "application/json; charset=utf-8",
-                                "{\\"error\\":\\"Content-Length inválido\\"}");
+                                "{\"error\":\"Content-Length inválido\"}");
                     }
                 }
                 Map<String, String> files = new HashMap<>();
@@ -478,6 +478,10 @@ public class WebServer extends NanoHTTPD {
         }
 
         if ("/api/webrtc/stop".equals(uri)) {
+            if (session.getMethod() != Method.POST || !esOrigenMismoHost(session)) {
+                return newFixedLengthResponse(Response.Status.FORBIDDEN,
+                        "application/json; charset=utf-8", "{\"error\":\"Solicitud no autorizada\"}");
+            }
             CameraService service = cameraService;
             if (service != null) service.detenerSesionWebRtc();
             return newFixedLengthResponse(Response.Status.OK,
