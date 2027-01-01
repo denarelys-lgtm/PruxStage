@@ -40,6 +40,7 @@ public final class H264ScreenEncoder {
     private final MediaProjection projection;
     private final Listener listener;
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean released = new AtomicBoolean(false);
 
     private MediaCodec codec;
     private Surface inputSurface;
@@ -68,6 +69,7 @@ public final class H264ScreenEncoder {
     private static int even(int value) { return (value & 1) == 0 ? value : value - 1; }
 
     public synchronized void start() throws Exception {
+        if (released.get()) throw new IllegalStateException("Encoder ya liberado");
         if (running.get()) return;
         MediaCodec created = MediaCodec.createEncoderByType(MIME);
         try {
@@ -77,7 +79,7 @@ public final class H264ScreenEncoder {
             format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
             format.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, IFRAME_INTERVAL_SECONDS);
-            if (android.os.Build.VERSION.SDK_INT >=  bitrateApiLevel()) {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.LOLLIPOP) {
                 format.setInteger(MediaFormat.KEY_BITRATE_MODE,
                         MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
             }
@@ -109,7 +111,6 @@ public final class H264ScreenEncoder {
         }
     }
 
-    private int bitrateApiLevel() { return 21; }
 
     private void drain() {
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -122,17 +123,21 @@ public final class H264ScreenEncoder {
                     ByteBuffer c1 = output.getByteBuffer("csd-1");
                     listener.onCodecConfig(copy(c0), copy(c1));
                 } else if (index >= 0) {
-                    ByteBuffer output = codec.getOutputBuffer(index);
-                    if (output != null && info.size > 0) {
-                        ByteBuffer slice = output.duplicate();
-                        slice.position(info.offset);
-                        slice.limit(info.offset + info.size);
-                        byte[] bytes = new byte[info.size];
-                        slice.get(bytes);
-                        boolean key = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
-                        listener.onEncodedFrame(bytes, info.presentationTimeUs, key);
+                    try {
+                        ByteBuffer output = codec.getOutputBuffer(index);
+                        if (output != null && info.size > 0) {
+                            ByteBuffer slice = output.duplicate();
+                            slice.position(info.offset);
+                            slice.limit(info.offset + info.size);
+                            byte[] bytes = new byte[info.size];
+                            slice.get(bytes);
+                            boolean key = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
+                            listener.onEncodedFrame(bytes, info.presentationTimeUs, key);
+                        }
+                    } finally {
+                        // A listener failure must never leak a MediaCodec output slot.
+                        codec.releaseOutputBuffer(index, false);
                     }
-                    codec.releaseOutputBuffer(index, false);
                 }
             } catch (Throwable t) {
                 if (running.get()) {
@@ -171,7 +176,17 @@ public final class H264ScreenEncoder {
     public boolean isRunning() { return running.get(); }
 
     public synchronized void release() {
+        if (!released.compareAndSet(false, true)) return;
         running.set(false);
+
+        // Let the drain loop leave dequeueOutputBuffer before releasing the codec.
+        HandlerThread thread = drainThread;
+        if (thread != null && Thread.currentThread() != thread) {
+            try { thread.join(1500L); } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
         if (virtualDisplay != null) {
             try { virtualDisplay.setSurface(null); } catch (Throwable ignored) {}
             try { virtualDisplay.release(); } catch (Throwable ignored) {}
