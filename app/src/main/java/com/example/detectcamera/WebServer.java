@@ -699,13 +699,14 @@ public class WebServer extends NanoHTTPD {
                 + "      const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] }); peer = pc;"
                 + "      pc.addTransceiver('video', { direction: 'recvonly' });"
                 + "      pc.ontrack = (event) => { const video = document.getElementById('screenVideo'); video.srcObject = event.streams[0]; video.style.display = 'block'; document.getElementById('screenImg').style.display = 'none'; video.play().catch(() => {}); };"
+                + "      pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed' || pc.connectionState === 'closed') { detenerWebRTC(); } }"
                 + "      const offer = await pc.createOffer(); await pc.setLocalDescription(offer); await esperarICE(pc);"
                 + "      const response = await fetch('/api/webrtc/offer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sdp: pc.localDescription.sdp }) });"
                 + "      const data = await response.json(); if (!response.ok) throw new Error(data.error || 'Señalización rechazada');"
                 + "      await pc.setRemoteDescription({ type: data.type, sdp: data.sdp });"
                 + "    } catch (error) { console.error('WebRTC:', error); alert('No se pudo iniciar WebRTC: ' + error.message); await detenerWebRTC(); }"
                 + "  }"
-                + "  async function detenerWebRTC() { if (peer) { try { await fetch('/api/webrtc/stop'); } catch (e) {} peer.close(); peer = null; } const video = document.getElementById('screenVideo'); video.pause(); video.srcObject = null; video.style.display = 'none'; document.getElementById('screenImg').style.display = 'block'; }"
+                + "  async function detenerWebRTC() { if (peer) { try { await fetch('/api/webrtc/stop', { method: 'POST' }); } catch (e) {} peer.close(); peer = null; } const video = document.getElementById('screenVideo'); video.pause(); video.srcObject = null; video.style.display = 'none'; document.getElementById('screenImg').style.display = 'block'; }"
 
 
                 + "  function rotarImagen(id) {"
