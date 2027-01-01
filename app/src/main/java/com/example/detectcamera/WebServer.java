@@ -458,6 +458,20 @@ public class WebServer extends NanoHTTPD {
             }
         }
 
+        if ("/api/webrtc/status".equals(uri)) {
+            CameraService service = cameraService;
+            boolean ready = service != null && service.isScreenCaptureRunning();
+            JSONObject status = new JSONObject();
+            try {
+                status.put("captureReady", ready);
+                status.put("serviceAvailable", service != null);
+            } catch (Exception ignored) {}
+            Response response = newFixedLengthResponse(Response.Status.OK,
+                    "application/json; charset=utf-8", status.toString());
+            response.addHeader("Cache-Control", "no-store");
+            return response;
+        }
+
         if ("/api/webrtc/offer".equals(uri)) {
             if (session.getMethod() != Method.POST) {
                 return newFixedLengthResponse(Response.Status.METHOD_NOT_ALLOWED,
@@ -676,7 +690,9 @@ public class WebServer extends NanoHTTPD {
                 + ".card-header h3 { margin: 0; font-size: 15px; color: #00E676; }"
                 + ".video-wrapper { flex: 1; display: flex; align-items: center; justify-content: center; background: #000; "
                 + "                 overflow: hidden; border-radius: 6px; position: relative; width: 100%; height: 100%; }"
-                + "img.stream { max-width: 100%; max-height: 100%; object-fit: contain; transition: transform 0.2s ease; }"
+                + ".stream { display: block; max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; transform-origin: center center; transition: transform 0.2s ease; }"
+                + ".card.fullscreen-fallback { position: fixed !important; inset: 0 !important; z-index: 99999 !important; width: 100vw !important; height: 100dvh !important; max-width: none !important; max-height: none !important; min-width: 0 !important; min-height: 0 !important; margin: 0 !important; border-radius: 0 !important; box-sizing: border-box !important; }"
+                + "body.fullscreen-fallback-active { overflow: hidden; }"
                 + "button { padding: 8px 10px; margin: 2px; border: none; border-radius: 5px; font-weight: bold; cursor: pointer; color: white; font-size: 12px; }"
                 + ".btn-on { background-color: #00E676; color: #000; }"
                 + ".btn-bypass { background-color: #FF9100; color: #000; }"
@@ -701,7 +717,7 @@ public class WebServer extends NanoHTTPD {
                 + "  </div>"
                 + "  <div class='video-wrapper'>"
                 + "    <img id='screenImg' class='stream' src='/screen_stream' alt='Esperando...'>"
-                + "    <video id='screenVideo' autoplay playsinline muted style='display:none; max-width:100%; max-height:100%; object-fit:contain;'></video>"
+                + "    <video id='screenVideo' class='stream' autoplay playsinline muted style='display:none;'></video>"
                 + "  </div>"
                 + "  <div style='margin-top: 8px; display: flex; justify-content: center; gap: 4px;'>"
                 + "    <button class='btn-on' onclick=\"fetch('/api/screen?action=start')\">Modo Normal</button>"
@@ -752,43 +768,58 @@ public class WebServer extends NanoHTTPD {
                 + "  var controller = null;"
                 + "  var peer = null;"
                 + "  async function esperarICE(pc) { if (pc.iceGatheringState === 'complete') return; await new Promise((resolve, reject) => { const timer = setTimeout(() => reject(new Error('Timeout ICE')), 12000); pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') { clearTimeout(timer); resolve(); } }); }); }"
+                + "  async function esperarCapturaPantalla() {"
+                + "    let statusResponse = await fetch('/api/webrtc/status', { cache: 'no-store' });"
+                + "    let status = await statusResponse.json();"
+                + "    if (status.captureReady) return;"
+                + "    const startResponse = await fetch('/api/screen?action=start', { cache: 'no-store' });"
+                + "    if (!startResponse.ok) throw new Error('No se pudo solicitar la captura de pantalla.');"
+                + "    const deadline = Date.now() + 25000;"
+                + "    while (Date.now() < deadline) {"
+                + "      await new Promise(resolve => setTimeout(resolve, 500));"
+                + "      statusResponse = await fetch('/api/webrtc/status', { cache: 'no-store' });"
+                + "      if (statusResponse.ok) { status = await statusResponse.json(); if (status.captureReady) return; }"
+                + "    }"
+                + "    throw new Error('La captura todavía no está autorizada. Acepta el permiso de pantalla en el teléfono y vuelve a intentarlo.');"
+                + "  }"
                 + "  async function iniciarWebRTC() {"
+                + "    const button = document.querySelector('.btn-toggle[onclick="iniciarWebRTC()"]');"
+                + "    if (button) { button.disabled = true; button.innerText = 'Conectando…'; }"
                 + "    try {"
                 + "      if (peer) await detenerWebRTC();"
+                + "      await esperarCapturaPantalla();"
                 + "      const iceResponse = await fetch('/api/webrtc/ice-config', { cache: 'no-store' }); if (!iceResponse.ok) throw new Error('No se pudo cargar ICE'); const iceConfig = await iceResponse.json();"
                 + "      const pc = new RTCPeerConnection({ iceServers: iceConfig.iceServers }); peer = pc;"
                 + "      pc.addTransceiver('video', { direction: 'recvonly' });"
-                + "      pc.ontrack = (event) => { const video = document.getElementById('screenVideo'); video.srcObject = event.streams[0]; video.style.display = 'block'; document.getElementById('screenImg').style.display = 'none'; video.play().catch(() => {}); };"
+                + "      pc.ontrack = (event) => { const video = document.getElementById('screenVideo'); video.srcObject = event.streams[0]; video.style.display = 'block'; document.getElementById('screenImg').style.display = 'none'; aplicarRotacion('screenImg'); video.play().catch(error => console.warn('Reproducción WebRTC:', error)); };"
                 + "      pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') { detenerWebRTC(); } }"
                 + "      const offer = await pc.createOffer(); await pc.setLocalDescription(offer); await esperarICE(pc);"
                 + "      const response = await fetch('/api/webrtc/offer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sdp: pc.localDescription.sdp }) });"
                 + "      const data = await response.json(); if (!response.ok) throw new Error(data.error || 'Señalización rechazada');"
                 + "      await pc.setRemoteDescription({ type: data.type, sdp: data.sdp });"
                 + "    } catch (error) { console.error('WebRTC:', error); alert('No se pudo iniciar WebRTC: ' + error.message); await detenerWebRTC(); }"
+                + "    finally { if (button) { button.disabled = false; button.innerText = 'WebRTC fluido'; } }"
                 + "  }"
-                + "  async function detenerWebRTC() { if (peer) { try { await fetch('/api/webrtc/stop', { method: 'POST' }); } catch (e) {} peer.close(); peer = null; } const video = document.getElementById('screenVideo'); video.pause(); video.srcObject = null; video.style.display = 'none'; document.getElementById('screenImg').style.display = 'block'; }"
+                + "  async function detenerWebRTC() { if (peer) { const oldPeer = peer; peer = null; try { await fetch('/api/webrtc/stop', { method: 'POST' }); } catch (e) {} oldPeer.close(); } const video = document.getElementById('screenVideo'); video.pause(); video.srcObject = null; video.style.display = 'none'; document.getElementById('screenImg').style.display = 'block'; }"
 
 
-                + "  function rotarImagen(id) {"
-                + "    const img = document.getElementById(id);"
-                + "    if (!img) return;"
-                + "    rotaciones[id] = (rotaciones[id] + 90) % 360;"
-                + "    const girado = rotaciones[id] % 180 !== 0;"
-                + "    img.style.transformOrigin = 'center center';"
-                + "    img.style.transform = 'rotate(' + rotaciones[id] + 'deg)' + (girado ? ' scale(0.78)' : '');"
-                + "    img.style.maxWidth = girado ? '78%' : '100%';"
-                + "    img.style.maxHeight = girado ? '78%' : '100%';"
+                + "  function aplicarRotacion(id) {"
+                + "    const angle = rotaciones[id] || 0;"
+                + "    const rotated = angle % 180 !== 0;"
+                + "    const targets = id === 'screenImg' ? [document.getElementById('screenImg'), document.getElementById('screenVideo')] : [document.getElementById(id)];"
+                + "    targets.forEach(media => { if (!media) return; media.style.transformOrigin = 'center center'; media.style.transform = 'rotate(' + angle + 'deg)' + (rotated ? ' scale(0.78)' : ''); media.style.maxWidth = rotated ? '78%' : '100%'; media.style.maxHeight = rotated ? '78%' : '100%'; });"
                 + "  }"
+                + "  function rotarImagen(id) { rotaciones[id] = ((rotaciones[id] || 0) + 90) % 360; aplicarRotacion(id); }"
                 + ""
                 + ""
-                + "  function pantallaCompleta(cardId) {"
-                + "    var elem = document.getElementById(cardId);"
-                + "    if (!document.fullscreenElement) {"
-                + "      if (elem.requestFullscreen) elem.requestFullscreen();"
-                + "    } else {"
-                + "      if (document.exitFullscreen) document.exitFullscreen();"
-                + "    }"
+                + "  async function pantallaCompleta(cardId) {"
+                + "    const elem = document.getElementById(cardId); if (!elem) return;"
+                + "    if (elem.classList.contains('fullscreen-fallback')) { elem.classList.remove('fullscreen-fallback'); document.body.classList.remove('fullscreen-fallback-active'); return; }"
+                + "    if (document.fullscreenElement) { try { await document.exitFullscreen(); } catch (e) {} return; }"
+                + "    if (elem.requestFullscreen) { try { await elem.requestFullscreen(); return; } catch (e) { console.warn('Fullscreen nativo no disponible:', e); } }"
+                + "    elem.classList.add('fullscreen-fallback'); document.body.classList.add('fullscreen-fallback-active');"
                 + "  }"
+                + "  document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement) { document.querySelectorAll('.card.fullscreen-fallback').forEach(card => card.classList.remove('fullscreen-fallback')); document.body.classList.remove('fullscreen-fallback-active'); } });"
 
                 + "  async function toggleAudio(modoDeseado) {"
                 + "    if (listeningMode === modoDeseado) { detenerAudioWeb(); return; }"
@@ -823,10 +854,11 @@ public class WebServer extends NanoHTTPD {
                 + "        if (pendingByte >= 0) { const joined = new Uint8Array(raw.length + 1); joined[0] = pendingByte; joined.set(raw, 1); raw = joined; pendingByte = -1; }"
                 + "        if (raw.length % 2) { pendingByte = raw[raw.length - 1]; raw = raw.slice(0, raw.length - 1); }"
                 + "        if (!raw.length) continue;"
-                + "        const pcm16 = new Int16Array(raw.buffer, raw.byteOffset, raw.byteLength / 2);"
-                + "        const audioBuffer = audioCtx.createBuffer(1, pcm16.length, 44100);"
+                + "        const sampleCount = raw.byteLength / 2;"
+                + "        const audioBuffer = audioCtx.createBuffer(1, sampleCount, 44100);"
                 + "        const samples = audioBuffer.getChannelData(0);"
-                + "        for (let i = 0; i < pcm16.length; i++) samples[i] = pcm16[i] / 32768;"
+                + "        const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);"
+                + "        for (let i = 0; i < sampleCount; i++) samples[i] = view.getInt16(i * 2, true) / 32768;"
                 + "        const source = audioCtx.createBufferSource(); source.buffer = audioBuffer; source.connect(audioCtx.destination);"
                 + "        const now = audioCtx.currentTime; if (nextTime < now) nextTime = now + 0.02; source.start(nextTime); nextTime += audioBuffer.duration;"
                 + "      }"
