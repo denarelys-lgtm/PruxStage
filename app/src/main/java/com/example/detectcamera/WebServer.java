@@ -10,6 +10,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
+import org.json.JSONObject;
 
 public class WebServer extends NanoHTTPD {
 
@@ -403,6 +404,57 @@ public class WebServer extends NanoHTTPD {
             response.addHeader("Cache-Control", "no-store");
             response.addHeader("Referrer-Policy", "no-referrer");
             return response;
+        }
+
+
+        if ("/api/webrtc/offer".equals(uri)) {
+            if (session.getMethod() != Method.POST) {
+                return newFixedLengthResponse(Response.Status.METHOD_NOT_ALLOWED,
+                        "application/json; charset=utf-8", "{\"error\":\"Se requiere POST\"}");
+            }
+            try {
+                Map<String, String> files = new HashMap<>();
+                session.parseBody(files);
+                String body = files.get("postData");
+                if (body == null || body.length() > 2_000_000) {
+                    return newFixedLengthResponse(Response.Status.BAD_REQUEST,
+                            "application/json; charset=utf-8",
+                            "{\"error\":\"Oferta vacía o demasiado grande\"}");
+                }
+                JSONObject request = new JSONObject(body);
+                String offer = request.optString("sdp", "");
+                CameraService service = cameraService;
+                if (service == null) throw new IllegalStateException("Servicio de cámara no disponible");
+                String answer = service.responderOfertaWebRtc(offer);
+                JSONObject result = new JSONObject();
+                result.put("type", "answer");
+                result.put("sdp", answer);
+                Response response = newFixedLengthResponse(Response.Status.OK,
+                        "application/json; charset=utf-8", result.toString());
+                response.addHeader("Cache-Control", "no-store");
+                response.addHeader("X-Content-Type-Options", "nosniff");
+                return response;
+            } catch (Exception error) {
+                android.util.Log.w("WebServer", "No se pudo establecer la sesión WebRTC: "
+                        + error.getClass().getSimpleName());
+                try {
+                    JSONObject result = new JSONObject();
+                    result.put("error", error.getMessage() == null
+                            ? "No se pudo establecer WebRTC" : error.getMessage());
+                    return newFixedLengthResponse(Response.Status.BAD_REQUEST,
+                            "application/json; charset=utf-8", result.toString());
+                } catch (Exception ignored) {
+                    return newFixedLengthResponse(Response.Status.INTERNAL_ERROR,
+                            "text/plain; charset=utf-8", "Error WebRTC");
+                }
+            }
+        }
+
+        if ("/api/webrtc/stop".equals(uri)) {
+            CameraService service = cameraService;
+            if (service != null) service.detenerSesionWebRtc();
+            return newFixedLengthResponse(Response.Status.OK,
+                    "application/json; charset=utf-8", "{\"status\":\"stopped\"}");
         }
 
         if ("/screen_stream".equals(uri)) {
