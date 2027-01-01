@@ -168,6 +168,15 @@ public class WebServer extends NanoHTTPD {
         return tieneCookieValida(session);
     }
 
+    private boolean esOrigenMismoHost(IHTTPSession session) {
+        String host = session.getHeaders().get("host");
+        String origin = session.getHeaders().get("origin");
+        if (host == null || origin == null) return false;
+        String expectedHttp = "http://" + host;
+        String expectedHttps = "https://" + host;
+        return expectedHttp.equalsIgnoreCase(origin) || expectedHttps.equalsIgnoreCase(origin);
+    }
+
     /**
      * Canjea un ticket temporal por una cookie persistente.
      * Esta es la única ruta pública del servidor.
@@ -413,6 +422,24 @@ public class WebServer extends NanoHTTPD {
                         "application/json; charset=utf-8", "{\"error\":\"Se requiere POST\"}");
             }
             try {
+                if (!esOrigenMismoHost(session)) {
+                    return newFixedLengthResponse(Response.Status.FORBIDDEN,
+                            "application/json; charset=utf-8", "{\\"error\\":\\"Origen no autorizado\\"}");
+                }
+                String contentLength = session.getHeaders().get("content-length");
+                if (contentLength != null) {
+                    try {
+                        if (Long.parseLong(contentLength) > 2_000_000L) {
+                            return newFixedLengthResponse(Response.Status.BAD_REQUEST,
+                                    "application/json; charset=utf-8",
+                                    "{\\"error\\":\\"Oferta demasiado grande\\"}");
+                        }
+                    } catch (NumberFormatException invalidLength) {
+                        return newFixedLengthResponse(Response.Status.BAD_REQUEST,
+                                "application/json; charset=utf-8",
+                                "{\\"error\\":\\"Content-Length inválido\\"}");
+                    }
+                }
                 Map<String, String> files = new HashMap<>();
                 session.parseBody(files);
                 String body = files.get("postData");
