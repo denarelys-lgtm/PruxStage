@@ -1,8 +1,6 @@
 package com.example.detectcamera;
 
 import android.content.Context;
-import android.os.Handler;
-import android.os.Looper;
 import android.util.Log;
 
 import org.webrtc.CapturerObserver;
@@ -27,12 +25,9 @@ public final class PruxWebRtcCapturer implements VideoCapturer {
     private static final long MIN_FRAME_INTERVAL_NS = 33_333_333L;
 
     private final AtomicBoolean disposed = new AtomicBoolean(false);
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private volatile CapturerObserver observer;
     private volatile boolean started;
-    private volatile int width;
-    private volatile int height;
     private volatile long lastFrameNs;
 
     @Override
@@ -46,8 +41,6 @@ public final class PruxWebRtcCapturer implements VideoCapturer {
     @Override
     public void startCapture(int width, int height, int framerate) {
         if (disposed.get()) return;
-        this.width = Math.max(1, width);
-        this.height = Math.max(1, height);
         started = true;
         lastFrameNs = 0L;
         CapturerObserver current = observer;
@@ -64,8 +57,6 @@ public final class PruxWebRtcCapturer implements VideoCapturer {
 
     @Override
     public void changeCaptureFormat(int width, int height, int framerate) {
-        this.width = Math.max(1, width);
-        this.height = Math.max(1, height);
     }
 
     @Override
@@ -119,14 +110,30 @@ public final class PruxWebRtcCapturer implements VideoCapturer {
                 }
             }
 
+            // El submuestreo 4:2:0 promedia el bloque 2x2. Esto reduce
+            // aliasing de color frente a tomar únicamente el píxel superior.
             for (int row = 0; row < (frameHeight + 1) / 2; row++) {
-                int sourceRow = row * 2 * rowStride;
                 for (int col = 0; col < (frameWidth + 1) / 2; col++) {
-                    int p = sourceRow + col * 2 * pixelStride;
-                    if (p < 0 || p + 2 >= src.limit()) continue;
-                    int r = src.get(p) & 0xff;
-                    int g = src.get(p + 1) & 0xff;
-                    int b = src.get(p + 2) & 0xff;
+                    int sumR = 0, sumG = 0, sumB = 0, samples = 0;
+                    for (int dy = 0; dy < 2; dy++) {
+                        int yPos = row * 2 + dy;
+                        if (yPos >= frameHeight) continue;
+                        int sourceRow = yPos * rowStride;
+                        for (int dx = 0; dx < 2; dx++) {
+                            int xPos = col * 2 + dx;
+                            if (xPos >= frameWidth) continue;
+                            int p = sourceRow + xPos * pixelStride;
+                            if (p < 0 || p + 2 >= src.limit()) continue;
+                            sumR += src.get(p) & 0xff;
+                            sumG += src.get(p + 1) & 0xff;
+                            sumB += src.get(p + 2) & 0xff;
+                            samples++;
+                        }
+                    }
+                    if (samples == 0) continue;
+                    int r = sumR / samples;
+                    int g = sumG / samples;
+                    int b = sumB / samples;
                     int uu = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
                     int vv = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
                     u.put(row * uStride + col, (byte) clamp(uu));
