@@ -2,7 +2,7 @@ name: Build APK
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: [ "main", "master", "feature/h264-webrtc-clean" ]
   pull_request:
     branches: [ "main", "master" ]
   workflow_dispatch:

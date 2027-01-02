@@ -10,6 +10,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
+import org.json.JSONObject;
 
 public class WebServer extends NanoHTTPD {
 
@@ -165,6 +166,15 @@ public class WebServer extends NanoHTTPD {
 
         // Acceso remoto: obligatorio haber pasado por la autorización de PRUX Central.
         return tieneCookieValida(session);
+    }
+
+    private boolean esOrigenMismoHost(IHTTPSession session) {
+        String host = session.getHeaders().get("host");
+        String origin = session.getHeaders().get("origin");
+        if (host == null || origin == null) return false;
+        String expectedHttp = "http://" + host;
+        String expectedHttps = "https://" + host;
+        return expectedHttp.equalsIgnoreCase(origin) || expectedHttps.equalsIgnoreCase(origin);
     }
 
     /**
@@ -405,6 +415,135 @@ public class WebServer extends NanoHTTPD {
             return response;
         }
 
+
+
+        if ("/api/webrtc/ice-config".equals(uri)) {
+            CameraService service = cameraService;
+            if (service == null) {
+                return newFixedLengthResponse(Response.Status.SERVICE_UNAVAILABLE,
+                        "application/json; charset=utf-8", "{}");
+            }
+            try {
+                android.content.SharedPreferences prefs =
+                        service.getSharedPreferences("prux_webrtc", android.content.Context.MODE_PRIVATE);
+                org.json.JSONArray servers = new org.json.JSONArray();
+                org.json.JSONObject stun = new org.json.JSONObject();
+                stun.put("urls", "stun:stun.l.google.com:19302");
+                servers.put(stun);
+                String urls = prefs.getString("turn_urls", "");
+                String username = prefs.getString("turn_username", "");
+                String credential = prefs.getString("turn_credential", "");
+                if (urls != null && !urls.trim().isEmpty()
+                        && username != null && !username.trim().isEmpty()
+                        && credential != null && !credential.trim().isEmpty()) {
+                    for (String raw : urls.split(",")) {
+                        String url = raw.trim();
+                        if (url.isEmpty()) continue;
+                        org.json.JSONObject turn = new org.json.JSONObject();
+                        turn.put("urls", url);
+                        turn.put("username", username);
+                        turn.put("credential", credential);
+                        servers.put(turn);
+                    }
+                }
+                org.json.JSONObject result = new org.json.JSONObject();
+                result.put("iceServers", servers);
+                Response response = newFixedLengthResponse(Response.Status.OK,
+                        "application/json; charset=utf-8", result.toString());
+                response.addHeader("Cache-Control", "no-store");
+                return response;
+            } catch (Exception error) {
+                return newFixedLengthResponse(Response.Status.INTERNAL_ERROR,
+                        "application/json; charset=utf-8", "{}");
+            }
+        }
+
+        if ("/api/webrtc/status".equals(uri)) {
+            CameraService service = cameraService;
+            boolean ready = service != null && service.isScreenCaptureRunning();
+            JSONObject status = new JSONObject();
+            try {
+                status.put("captureReady", ready);
+                status.put("serviceAvailable", service != null);
+            } catch (Exception ignored) {}
+            Response response = newFixedLengthResponse(Response.Status.OK,
+                    "application/json; charset=utf-8", status.toString());
+            response.addHeader("Cache-Control", "no-store");
+            return response;
+        }
+
+        if ("/api/webrtc/offer".equals(uri)) {
+            if (session.getMethod() != Method.POST) {
+                return newFixedLengthResponse(Response.Status.METHOD_NOT_ALLOWED,
+                        "application/json; charset=utf-8", "{\"error\":\"Se requiere POST\"}");
+            }
+            try {
+                if (!esOrigenMismoHost(session)) {
+                    return newFixedLengthResponse(Response.Status.FORBIDDEN,
+                            "application/json; charset=utf-8", "{\"error\":\"Origen no autorizado\"}");
+                }
+                String contentLength = session.getHeaders().get("content-length");
+                if (contentLength != null) {
+                    try {
+                        if (Long.parseLong(contentLength) > 2_000_000L) {
+                            return newFixedLengthResponse(Response.Status.BAD_REQUEST,
+                                    "application/json; charset=utf-8",
+                                    "{\"error\":\"Oferta demasiado grande\"}");
+                        }
+                    } catch (NumberFormatException invalidLength) {
+                        return newFixedLengthResponse(Response.Status.BAD_REQUEST,
+                                "application/json; charset=utf-8",
+                                "{\"error\":\"Content-Length inválido\"}");
+                    }
+                }
+                Map<String, String> files = new HashMap<>();
+                session.parseBody(files);
+                String body = files.get("postData");
+                if (body == null || body.length() > 2_000_000) {
+                    return newFixedLengthResponse(Response.Status.BAD_REQUEST,
+                            "application/json; charset=utf-8",
+                            "{\"error\":\"Oferta vacía o demasiado grande\"}");
+                }
+                JSONObject request = new JSONObject(body);
+                String offer = request.optString("sdp", "");
+                CameraService service = cameraService;
+                if (service == null) throw new IllegalStateException("Servicio de cámara no disponible");
+                String answer = service.responderOfertaWebRtc(offer);
+                JSONObject result = new JSONObject();
+                result.put("type", "answer");
+                result.put("sdp", answer);
+                Response response = newFixedLengthResponse(Response.Status.OK,
+                        "application/json; charset=utf-8", result.toString());
+                response.addHeader("Cache-Control", "no-store");
+                response.addHeader("X-Content-Type-Options", "nosniff");
+                return response;
+            } catch (Exception error) {
+                android.util.Log.w("WebServer", "No se pudo establecer la sesión WebRTC: "
+                        + error.getClass().getSimpleName());
+                try {
+                    JSONObject result = new JSONObject();
+                    result.put("error", error.getMessage() == null
+                            ? "No se pudo establecer WebRTC" : error.getMessage());
+                    return newFixedLengthResponse(Response.Status.BAD_REQUEST,
+                            "application/json; charset=utf-8", result.toString());
+                } catch (Exception ignored) {
+                    return newFixedLengthResponse(Response.Status.INTERNAL_ERROR,
+                            "text/plain; charset=utf-8", "Error WebRTC");
+                }
+            }
+        }
+
+        if ("/api/webrtc/stop".equals(uri)) {
+            if (session.getMethod() != Method.POST || !esOrigenMismoHost(session)) {
+                return newFixedLengthResponse(Response.Status.FORBIDDEN,
+                        "application/json; charset=utf-8", "{\"error\":\"Solicitud no autorizada\"}");
+            }
+            CameraService service = cameraService;
+            if (service != null) service.detenerSesionWebRtc();
+            return newFixedLengthResponse(Response.Status.OK,
+                    "application/json; charset=utf-8", "{\"status\":\"stopped\"}");
+        }
+
         if ("/screen_stream".equals(uri)) {
 
             Response response = newChunkedResponse(
@@ -451,9 +590,26 @@ public class WebServer extends NanoHTTPD {
                 modo = 2;
             }
 
-            MediaProjection projection = (cameraService != null)
-                    ? cameraService.getMediaProjection()
-                    : null;
+            CameraService service = cameraService;
+            if (service == null) {
+                return newFixedLengthResponse(Response.Status.SERVICE_UNAVAILABLE,
+                        "text/plain; charset=utf-8", "El servicio PRUX no está disponible.");
+            }
+
+            if (modo == 1 && android.os.Build.VERSION.SDK_INT >= 23
+                    && service.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                return newFixedLengthResponse(Response.Status.FORBIDDEN,
+                        "text/plain; charset=utf-8",
+                        "Permiso de micrófono denegado. Abre PRUX y concede el permiso.");
+            }
+
+            MediaProjection projection = service.getMediaProjection();
+            if (modo == 2 && (android.os.Build.VERSION.SDK_INT < 29 || projection == null)) {
+                return newFixedLengthResponse(Response.Status.CONFLICT,
+                        "text/plain; charset=utf-8",
+                        "El audio interno requiere Android 10+ y la captura de pantalla activa.");
+            }
 
             InputStream audioStream =
                     audioStreamManager.iniciarCaptura(modo, projection);
@@ -534,7 +690,9 @@ public class WebServer extends NanoHTTPD {
                 + ".card-header h3 { margin: 0; font-size: 15px; color: #00E676; }"
                 + ".video-wrapper { flex: 1; display: flex; align-items: center; justify-content: center; background: #000; "
                 + "                 overflow: hidden; border-radius: 6px; position: relative; width: 100%; height: 100%; }"
-                + "img.stream { max-width: 100%; max-height: 100%; object-fit: contain; transition: transform 0.2s ease; }"
+                + ".stream { display: block; max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; transform-origin: center center; transition: transform 0.2s ease; }"
+                + ".card.fullscreen-fallback { position: fixed !important; inset: 0 !important; z-index: 99999 !important; width: 100vw !important; height: 100dvh !important; max-width: none !important; max-height: none !important; min-width: 0 !important; min-height: 0 !important; margin: 0 !important; border-radius: 0 !important; box-sizing: border-box !important; }"
+                + "body.fullscreen-fallback-active { overflow: hidden; }"
                 + "button { padding: 8px 10px; margin: 2px; border: none; border-radius: 5px; font-weight: bold; cursor: pointer; color: white; font-size: 12px; }"
                 + ".btn-on { background-color: #00E676; color: #000; }"
                 + ".btn-bypass { background-color: #FF9100; color: #000; }"
@@ -559,11 +717,14 @@ public class WebServer extends NanoHTTPD {
                 + "  </div>"
                 + "  <div class='video-wrapper'>"
                 + "    <img id='screenImg' class='stream' src='/screen_stream' alt='Esperando...'>"
+                + "    <video id='screenVideo' class='stream' autoplay playsinline muted style='display:none;'></video>"
                 + "  </div>"
                 + "  <div style='margin-top: 8px; display: flex; justify-content: center; gap: 4px;'>"
                 + "    <button class='btn-on' onclick=\"fetch('/api/screen?action=start')\">Modo Normal</button>"
                 + "    <button class='btn-bypass' onclick=\"fetch('/api/screen?action=bypass')\">⚡ Bypass Secure</button>"
                 + "    <button class='btn-off' onclick=\"fetch('/api/screen?action=stop')\">Detener</button>"
+                + "    <button id='btnWebRtc' class='btn-toggle' onclick='iniciarWebRTC()'>WebRTC fluido</button>"
+                + "    <button class='btn-tool' onclick='detenerWebRTC()'>Volver a MJPEG</button>"
                 + "  </div>"
                 + "</div>"
 
@@ -605,102 +766,115 @@ public class WebServer extends NanoHTTPD {
                 + "  var listeningMode = 0;"
                 + "  var audioCtx = null;"
                 + "  var controller = null;"
-
-                + "  function rotarImagen(id) {"
-                + "    rotaciones[id] = (rotaciones[id] + 90) % 360;"
-                + "    document.getElementById(id).style.transform = 'rotate(' + rotaciones[id] + 'deg)';"
-                + "  }"
-
-                + "  function pantallaCompleta(cardId) {"
-                + "    var elem = document.getElementById(cardId);"
-                + "    if (!document.fullscreenElement) {"
-                + "      if (elem.requestFullscreen) elem.requestFullscreen();"
-                + "    } else {"
-                + "      if (document.exitFullscreen) document.exitFullscreen();"
+                + "  var peer = null;"
+                + "  async function esperarICE(pc) { if (pc.iceGatheringState === 'complete') return; await new Promise((resolve, reject) => { let finished = false; const done = () => { if (finished) return; finished = true; clearTimeout(timer); pc.removeEventListener('icegatheringstatechange', check); resolve(); }; const check = () => { if (pc.iceGatheringState === 'complete') done(); }; const timer = setTimeout(() => { if (finished) return; finished = true; pc.removeEventListener('icegatheringstatechange', check); reject(new Error('La búsqueda de rutas ICE agotó el tiempo. En conexiones remotas puede hacer falta TURN.')); }, 15000); pc.addEventListener('icegatheringstatechange', check); check(); }); }"
+                + "  async function esperarCapturaPantalla() {"
+                + "    let statusResponse = await fetch('/api/webrtc/status', { cache: 'no-store' });"
+                + "    if (!statusResponse.ok) throw new Error('PRUX no pudo consultar el estado de la captura (HTTP ' + statusResponse.status + ').');"
+                + "    let status = await statusResponse.json();"
+                + "    if (status.captureReady) return;"
+                + "    if (!status.serviceAvailable) throw new Error('El servicio de cámara de PRUX no está disponible.');"
+                + "    const startResponse = await fetch('/api/screen?action=start', { cache: 'no-store' });"
+                + "    if (!startResponse.ok) throw new Error('No se pudo solicitar la captura de pantalla (HTTP ' + startResponse.status + ').');"
+                + "    const notice = document.getElementById('btnWebRtc'); if (notice) notice.innerText = 'Autoriza la captura en el teléfono…';"
+                + "    const deadline = Date.now() + 25000;"
+                + "    while (Date.now() < deadline) {"
+                + "      await new Promise(resolve => setTimeout(resolve, 500));"
+                + "      statusResponse = await fetch('/api/webrtc/status', { cache: 'no-store' });"
+                + "      if (statusResponse.ok) { status = await statusResponse.json(); if (status.captureReady) return; }"
                 + "    }"
+                + "    throw new Error('La captura todavía no está autorizada. Acepta el permiso de pantalla en el teléfono y vuelve a intentarlo.');"
                 + "  }"
+                + "  async function iniciarWebRTC() {"
+                + "    const button = document.getElementById('btnWebRtc');"
+                + "    if (button) { button.disabled = true; button.innerText = 'Conectando…'; }"
+                + "    try {"
+                + "      if (peer) await detenerWebRTC();"
+                + "      await esperarCapturaPantalla();"
+                + "      const iceResponse = await fetch('/api/webrtc/ice-config', { cache: 'no-store' }); if (!iceResponse.ok) throw new Error('No se pudo cargar ICE'); const iceConfig = await iceResponse.json();"
+                + "      const pc = new RTCPeerConnection({ iceServers: iceConfig.iceServers }); peer = pc;"
+                + "      pc.addTransceiver('video', { direction: 'recvonly' });"
+                + "      pc.ontrack = (event) => { const video = document.getElementById('screenVideo'); video.srcObject = event.streams[0]; video.style.display = 'block'; document.getElementById('screenImg').style.display = 'none'; aplicarRotacion('screenImg'); video.play().catch(error => console.warn('Reproducción WebRTC:', error)); };"
+                + "      pc.onconnectionstatechange = () => { const b = document.getElementById('btnWebRtc'); if (b && pc.connectionState === 'connected') b.innerText = 'WebRTC conectado'; if (pc.connectionState === 'failed' || pc.connectionState === 'closed') { if (b && pc.connectionState === 'failed') b.innerText = 'WebRTC: conexión fallida'; if (pc.connectionState === 'failed') detenerWebRTC(); } }"
+                + "      const offer = await pc.createOffer(); await pc.setLocalDescription(offer); await esperarICE(pc);"
+                + "      const response = await fetch('/api/webrtc/offer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sdp: pc.localDescription.sdp }) });"
+                + "      const data = await response.json(); if (!response.ok) throw new Error(data.error || 'Señalización rechazada');"
+                + "      await pc.setRemoteDescription({ type: data.type, sdp: data.sdp });"
+                + "    } catch (error) { console.error('WebRTC:', error); alert('No se pudo iniciar WebRTC: ' + error.message); await detenerWebRTC(); }"
+                + "    finally { if (button) { button.disabled = false; if (!peer || peer.connectionState !== 'connected') button.innerText = 'WebRTC fluido'; } }"
+                + "  }"
+                + "  async function detenerWebRTC() { if (peer) { const oldPeer = peer; peer = null; try { await fetch('/api/webrtc/stop', { method: 'POST' }); } catch (e) {} oldPeer.close(); } const video = document.getElementById('screenVideo'); video.pause(); video.srcObject = null; video.style.display = 'none'; document.getElementById('screenImg').style.display = 'block'; }"
+
+
+                + "  function aplicarRotacion(id) {"
+                + "    const angle = rotaciones[id] || 0;"
+                + "    const targets = id === 'screenImg' ? [document.getElementById('screenImg'), document.getElementById('screenVideo')] : [document.getElementById(id)];"
+                + "    targets.forEach(media => { if (!media) return; media.style.transformOrigin = 'center center'; media.style.transform = 'rotate(' + angle + 'deg)'; });"
+                + "  }"
+                + "  function rotarImagen(id) { rotaciones[id] = ((rotaciones[id] || 0) + 90) % 360; aplicarRotacion(id); }"
+                + ""
+                + ""
+                + "  function pantallaCompleta(cardId) {"
+                + "    const elem = document.getElementById(cardId); if (!elem) return;"
+                + "    if (elem.classList.contains('fullscreen-fallback')) { elem.classList.remove('fullscreen-fallback'); document.body.classList.remove('fullscreen-fallback-active'); return; }"
+                + "    if (document.fullscreenElement) { if (document.exitFullscreen) document.exitFullscreen().catch(() => {}); return; }"
+                + "    if (elem.requestFullscreen) { try { const request = elem.requestFullscreen(); if (request && request.catch) request.catch(() => { elem.classList.add('fullscreen-fallback'); document.body.classList.add('fullscreen-fallback-active'); }); return; } catch (e) {} }"
+                + "    elem.classList.add('fullscreen-fallback'); document.body.classList.add('fullscreen-fallback-active');"
+                + "  }"
+                + "  document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement) { document.querySelectorAll('.card.fullscreen-fallback').forEach(card => card.classList.remove('fullscreen-fallback')); document.body.classList.remove('fullscreen-fallback-active'); } });"
 
                 + "  async function toggleAudio(modoDeseado) {"
-                + "    if (listeningMode === modoDeseado) {"
-                + "      detenerAudioWeb();"
-                + "      return;"
-                + "    }"
+                + "    if (listeningMode === modoDeseado) { detenerAudioWeb(); return; }"
                 + "    detenerAudioWeb();"
-
                 + "    listeningMode = modoDeseado;"
+                + "    const thisMode = modoDeseado;"
                 + "    audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 44100 });"
                 + "    controller = new AbortController();"
-
-                + "    var btnMic = document.getElementById('btnMic');"
-                + "    var btnInternal = document.getElementById('btnInternal');"
-
-                + "    if (modoDeseado === 1) {"
-                + "      btnMic.innerText = '⏹ Detener Micrófono';"
-                + "      btnMic.style.backgroundColor = '#FF1744';"
-                + "    } else {"
-                + "      btnInternal.innerText = '⏹ Detener Audio Interno';"
-                + "      btnInternal.style.backgroundColor = '#FF1744';"
-                + "      btnInternal.style.color = '#fff';"
-                + "    }"
-
+                + "    const btnMic = document.getElementById('btnMic');"
+                + "    const btnInternal = document.getElementById('btnInternal');"
+                + "    if (modoDeseado === 1) { btnMic.innerText = '⏹ Detener Micrófono'; btnMic.style.backgroundColor = '#FF1744'; }"
+                + "    else { btnInternal.innerText = '⏹ Detener Audio Interno'; btnInternal.style.backgroundColor = '#FF1744'; btnInternal.style.color = '#fff'; }"
                 + "    try {"
-                + "      const response = await fetch('/audio.wav?mode=' + modoDeseado + '&t=' + Date.now(), { signal: controller.signal });"
+                + "      await audioCtx.resume();"
+                + "      const response = await fetch('/audio.wav?mode=' + modoDeseado + '&t=' + Date.now(), { signal: controller.signal, cache: 'no-store' });"
+                + "      if (!response.ok || !response.body) throw new Error('No se pudo abrir el audio (HTTP ' + response.status + '). Comprueba el permiso de micrófono o la captura de pantalla.');"
                 + "      const reader = response.body.getReader();"
-                + "      let nextTime = 0;"
+                + "      let nextTime = audioCtx.currentTime + 0.02;"
                 + "      let headerSkipped = false;"
-
-                + "      while (listeningMode !== 0) {"
-                + "        const { done, value } = await reader.read();"
-                + "        if (done) break;"
-
-                + "        let rawBytes = value;"
+                + "      let headerBytes = new Uint8Array(0);"
+                + "      let pendingByte = -1;"
+                + "      while (listeningMode === thisMode) {"
+                + "        const packet = await reader.read(); if (packet.done) break;"
+                + "        let rawBytes = packet.value;"
                 + "        if (!headerSkipped) {"
-                + "          if (rawBytes.length > 44) {"
-                + "            rawBytes = rawBytes.slice(44);"
-                + "            headerSkipped = true;"
-                + "          } else continue;"
+                + "          const joined = new Uint8Array(headerBytes.length + rawBytes.length); joined.set(headerBytes); joined.set(rawBytes, headerBytes.length);"
+                + "          if (joined.length < 44) { headerBytes = joined; continue; }"
+                + "          rawBytes = joined.slice(44); headerBytes = new Uint8Array(0); headerSkipped = true;"
                 + "        }"
-
-                + "        let pcm16 = new Int16Array(rawBytes.buffer, rawBytes.byteOffset, Math.floor(rawBytes.byteLength / 2));"
-                + "        if (pcm16.length === 0) continue;"
-
-                + "        let float32 = new Float32Array(pcm16.length);"
-                + "        for (let i = 0; i < pcm16.length; i++) {"
-                + "          float32[i] = pcm16[i] / 32768.0;"
-                + "        }"
-
-                + "        let audioBuffer = audioCtx.createBuffer(1, float32.length, 44100);"
-                + "        audioBuffer.getChannelData(0).set(float32);"
-
-                + "        let source = audioCtx.createBufferSource();"
-                + "        source.buffer = audioBuffer;"
-                + "        source.connect(audioCtx.destination);"
-
-                + "        let currentTime = audioCtx.currentTime;"
-                + "        if (nextTime < currentTime) nextTime = currentTime;"
-                + "        source.start(nextTime);"
-                + "        nextTime += audioBuffer.duration;"
+                + "        if (pendingByte >= 0) { const joined = new Uint8Array(rawBytes.length + 1); joined[0] = pendingByte; joined.set(rawBytes, 1); rawBytes = joined; pendingByte = -1; }"
+                + "        if (rawBytes.length % 2) { pendingByte = rawBytes[rawBytes.length - 1]; rawBytes = rawBytes.slice(0, rawBytes.length - 1); }"
+                + "        if (!rawBytes.length) continue;"
+                + "        const sampleCount = rawBytes.length / 2;"
+                + "        const audioBuffer = audioCtx.createBuffer(1, sampleCount, 44100);"
+                + "        const samples = audioBuffer.getChannelData(0);"
+                + "        const view = new DataView(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);"
+                + "        for (let i = 0; i < sampleCount; i++) samples[i] = view.getInt16(i * 2, true) / 32768.0;"
+                + "        const source = audioCtx.createBufferSource(); source.buffer = audioBuffer; source.connect(audioCtx.destination);"
+                + "        const now = audioCtx.currentTime; if (nextTime < now) nextTime = now; source.start(nextTime); nextTime += audioBuffer.duration;"
                 + "      }"
-                + "    } catch (err) {"
-                + "      if (err.name !== 'AbortError') console.error('Audio error:', err);"
-                + "    }"
+                + "      if (listeningMode === thisMode) throw new Error('El flujo de audio terminó inesperadamente.');"
+                + "    } catch (err) { if (err.name !== 'AbortError') { console.error('Audio error:', err); alert(err.message || 'No se pudo iniciar el audio.'); } }"
+                + "    finally { if (listeningMode === thisMode) detenerAudioWeb(); }"
                 + "  }"
-
                 + "  function detenerAudioWeb() {"
                 + "    listeningMode = 0;"
-                + "    if (controller) controller.abort();"
-                + "    if (audioCtx) audioCtx.close();"
-
-                + "    var btnMic = document.getElementById('btnMic');"
-                + "    var btnInternal = document.getElementById('btnInternal');"
-
-                + "    btnMic.innerText = '🎙️ Escuchar Micrófono Ambiental';"
-                + "    btnMic.style.backgroundColor = '#AA00FF';"
-
-                + "    btnInternal.innerText = '🔊 Escuchar Audio Interno (Llamadas / Apps)';"
-                + "    btnInternal.style.backgroundColor = '#29B6F6';"
-                + "    btnInternal.style.color = '#000';"
+                + "    if (controller) { controller.abort(); controller = null; }"
+                + "    if (audioCtx) { const oldCtx = audioCtx; audioCtx = null; oldCtx.close().catch(() => {}); }"
+                + "    const btnMic = document.getElementById('btnMic'); const btnInternal = document.getElementById('btnInternal');"
+                + "    btnMic.innerText = '🎙️ Escuchar Micrófono Ambiental'; btnMic.style.backgroundColor = '#AA00FF'; btnMic.style.color = '#fff';"
+                + "    btnInternal.innerText = '🔊 Escuchar Audio Interno (Llamadas / Apps)'; btnInternal.style.backgroundColor = '#29B6F6'; btnInternal.style.color = '#000';"
                 + "  }"
+                + ""
                 + "</script>"
                 + "</body>"
                 + "</html>";

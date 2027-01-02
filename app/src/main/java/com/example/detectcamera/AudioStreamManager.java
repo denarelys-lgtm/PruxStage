@@ -317,7 +317,12 @@ public class AudioStreamManager {
     private AudioRecord crearAudioRecord(int modo, MediaProjection mp, int bufferSize) {
         AudioRecord ar = null;
         try {
-            if (modo == 2 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mp != null) {
+            if (modo == 2) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || mp == null) {
+                    Log.e(TAG, "Audio interno requiere Android 10+ y una MediaProjection activa");
+                    return null;
+                }
+
                 AudioPlaybackCaptureConfiguration config =
                         new AudioPlaybackCaptureConfiguration.Builder(mp)
                                 .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
