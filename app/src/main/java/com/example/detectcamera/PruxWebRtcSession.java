@@ -31,6 +31,8 @@ public final class PruxWebRtcSession {
     private static final long SDP_TIMEOUT_SECONDS = 12L;
     private static final String VIDEO_TRACK_ID = "prux-screen-video";
     private static final String STREAM_ID = "prux-screen";
+    private static final Object FACTORY_INIT_LOCK = new Object();
+    private static volatile boolean factoryInitialized;
 
     private final Context context;
     private final ScreenCaptureController captureController;
@@ -61,12 +63,20 @@ public final class PruxWebRtcSession {
 
     private void initializeFactory() {
         if (factory != null) return;
-        PeerConnectionFactory.InitializationOptions options =
-                PeerConnectionFactory.InitializationOptions.builder(context)
-                        .setEnableInternalTracer(false)
-                        .createInitializationOptions();
-        PeerConnectionFactory.initialize(options);
+        if (!factoryInitialized) {
+            synchronized (FACTORY_INIT_LOCK) {
+                if (!factoryInitialized) {
+                    PeerConnectionFactory.InitializationOptions options =
+                            PeerConnectionFactory.InitializationOptions.builder(context)
+                                    .setEnableInternalTracer(false)
+                                    .createInitializationOptions();
+                    PeerConnectionFactory.initialize(options);
+                    factoryInitialized = true;
+                }
+            }
+        }
         factory = PeerConnectionFactory.builder().createPeerConnectionFactory();
+        if (factory == null) throw new IllegalStateException("No se pudo inicializar PeerConnectionFactory");
     }
 
     private void createPeer() {
